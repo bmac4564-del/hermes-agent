@@ -315,6 +315,12 @@ def run_conversation(
     # state registry.  Set BEFORE any tool dispatch so snapshots taken at
     # child-launch time see the parent's real id, not None.
     agent._current_task_id = effective_task_id
+    # Router management authority is scoped to one concrete turn. Target main
+    # does not carry the broader API-observability parent lineage, so generate
+    # only the turn identity Router needs before any authority decision.
+    agent._current_turn_id = (
+        f"{agent.session_id or 'session'}:{effective_task_id}:{uuid.uuid4().hex[:8]}"
+    )
     
     # Reset retry counters and iteration budget at the start of each turn
     # so subagent usage from a previous turn doesn't eat into the next one.
@@ -443,6 +449,38 @@ def run_conversation(
     messages.append(user_msg)
     current_turn_user_idx = len(messages) - 1
     agent._persist_user_message_idx = current_turn_user_idx
+
+    # Router Stable authority gate. Disabled mode is a pure no-op: no Router
+    # import, filesystem access, subprocess, or provider work. Enabled modes
+    # fail closed before compression, plugins, or provider-capable helpers.
+    _router_config = getattr(agent, "_router_stable_config", {"mode": "off"})
+    if not isinstance(_router_config, dict) or _router_config.get("mode") == "off":
+        agent._router_authority_snapshot = None
+        agent._router_management_runtime_token = None
+        agent._router_management_authority = None
+        _router_result = {
+            "mode": "off",
+            "status": "off",
+            "context": "",
+            "provider_calls": 0,
+            "persisted": False,
+        }
+
+        def revalidate_management_exception(_agent):
+            return None
+
+    else:
+        from agent.router_authority import (
+            prepare_authorized_turn_route,
+            revalidate_management_exception,
+        )
+
+        agent._router_management_restored_session = bool(conversation_history)
+        _router_result = prepare_authorized_turn_route(agent, original_user_message)
+        # Management authority is turn-local and must already survive a fresh
+        # runtime check before any compression, plugin, memory, or provider helper.
+        revalidate_management_exception(agent)
+    _router_user_context = str(_router_result.get("context") or "")
     
     if not agent.quiet_mode:
         _print_preview = _summarize_user_message_for_log(user_message)
@@ -501,6 +539,7 @@ def run_conversation(
             # context windows (each pass summarises the middle N turns).
             for _pass in range(3):
                 _orig_len = len(messages)
+                revalidate_management_exception(agent)
                 messages, active_system_prompt = agent._compress_context(
                     messages, system_message, approx_tokens=_preflight_tokens,
                     task_id=effective_task_id,
@@ -532,6 +571,16 @@ def run_conversation(
                 if _preflight_tokens < agent.context_compressor.threshold_tokens:
                     break  # Under threshold
 
+    # Compression may replace and reindex the message list. The current turn
+    # is always the last user message at this pre-provider boundary.
+    for _message_index in range(len(messages) - 1, -1, -1):
+        if messages[_message_index].get("role") == "user":
+            current_turn_user_idx = _message_index
+            agent._persist_user_message_idx = current_turn_user_idx
+            break
+    else:
+        raise RuntimeError("current user message missing after preflight compression")
+
     # Plugin hook: pre_llm_call
     # Fired once per turn before the tool-calling loop.  Plugins can
     # return a dict with a ``context`` key (or a plain string) whose
@@ -545,6 +594,7 @@ def run_conversation(
     #
     # All injected context is ephemeral (not persisted to session DB).
     _plugin_user_context = ""
+    revalidate_management_exception(agent)
     try:
         from hermes_cli.plugins import invoke_hook as _invoke_hook
         _pre_results = _invoke_hook(
@@ -608,6 +658,7 @@ def run_conversation(
     # Must happen BEFORE prefetch_all() so providers know which turn it is
     # and can gate context/dialectic refresh via contextCadence/dialecticCadence.
     if agent._memory_manager:
+        revalidate_management_exception(agent)
         try:
             _turn_msg = original_user_message if isinstance(original_user_message, str) else ""
             agent._memory_manager.on_turn_start(agent._user_turn_count, _turn_msg)
@@ -621,6 +672,7 @@ def run_conversation(
     # injected skill content that bloats / breaks provider queries.
     _ext_prefetch_cache = ""
     if agent._memory_manager:
+        revalidate_management_exception(agent)
         try:
             _query = original_user_message if isinstance(original_user_message, str) else ""
             _ext_prefetch_cache = agent._memory_manager.prefetch_all(_query) or ""
@@ -633,6 +685,7 @@ def run_conversation(
     # See agent/transports/codex_app_server_session.py for the adapter
     # and references/codex-app-server-runtime.md for the rationale.
     if agent.api_mode == "codex_app_server":
+        revalidate_management_exception(agent)
         return agent._run_codex_app_server_turn(
             user_message=user_message,
             original_user_message=original_user_message,
@@ -642,6 +695,10 @@ def run_conversation(
         )
 
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
+        # Management break-glass expiry, monitor/timer, rollback, packet,
+        # live-prestate, and budget state are checked again at every provider
+        # boundary. A mid-turn failure propagates before dispatch.
+        revalidate_management_exception(agent)
         # Reset per-turn checkpoint dedup so each iteration can take one snapshot
         agent._checkpoint_mgr.new_turn()
 
@@ -790,8 +847,8 @@ def run_conversation(
             api_msg = msg.copy()
 
             # Inject ephemeral context into the current turn's user message.
-            # Sources: memory manager prefetch + plugin pre_llm_call hooks
-            # with target="user_message" (the default).  Both are
+            # Sources: memory manager prefetch, plugin pre_llm_call hooks,
+            # and the authority-gated Router Stable advisory. All are
             # API-call-time only — the original message in `messages` is
             # never mutated, so nothing leaks into session persistence.
             if idx == current_turn_user_idx and msg.get("role") == "user":
@@ -802,6 +859,8 @@ def run_conversation(
                         _injections.append(_fenced)
                 if _plugin_user_context:
                     _injections.append(_plugin_user_context)
+                if _router_user_context:
+                    _injections.append(_router_user_context)
                 if _injections:
                     _base = api_msg.get("content", "")
                     if isinstance(_base, str):
@@ -1001,6 +1060,9 @@ def run_conversation(
         api_kwargs = None  # Guard against UnboundLocalError in except handler
 
         while retry_count < max_retries:
+            # A backoff or provider failure can carry the turn across the
+            # signed deadline. Never retry under expired break-glass authority.
+            revalidate_management_exception(agent)
             # ── Nous Portal rate limit guard ──────────────────────
             # If another session already recorded that Nous is rate-
             # limited, skip the API call entirely.  Each attempt
@@ -1137,12 +1199,17 @@ def run_conversation(
                     if isinstance(getattr(agent, "client", None), Mock):
                         _use_streaming = False
 
-                if _use_streaming:
-                    response = agent._interruptible_streaming_api_call(
-                        api_kwargs, on_first_delta=_stop_spinner
-                    )
-                else:
-                    response = agent._interruptible_api_call(api_kwargs)
+                def _perform_api_call(next_api_kwargs):
+                    # Final fail-closed check after plugins and immediately
+                    # before the provider transport is entered.
+                    revalidate_management_exception(agent)
+                    if _use_streaming:
+                        return agent._interruptible_streaming_api_call(
+                            next_api_kwargs, on_first_delta=_stop_spinner
+                        )
+                    return agent._interruptible_api_call(next_api_kwargs)
+
+                response = _perform_api_call(api_kwargs)
                 
                 api_duration = time.time() - api_start_time
                 

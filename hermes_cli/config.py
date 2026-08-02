@@ -34,6 +34,44 @@ logger = logging.getLogger(__name__)
 # so concurrent CLI/gateway loads of a broken config.yaml don't spam stderr
 # every time. Cleared automatically when the file changes (different mtime).
 _CONFIG_PARSE_WARNED: set = set()
+_ROUTER_STABLE_CONFIG_MARKER = "router_stable"
+_CONFIG_ESCAPED_CODEPOINT_RE = re.compile(
+    r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))"
+)
+
+
+class FailClosedConfigError(RuntimeError):
+    """Raised when Router authority cannot safely fall back to disabled defaults."""
+
+
+def _config_bytes_contain_router_stable_surface(config_bytes: bytes) -> bool:
+    """Detect literal or escaped Router config keys in malformed bytes."""
+    text = config_bytes.decode("utf-8", errors="ignore")
+
+    def _decode_escape(match: re.Match[str]) -> str:
+        try:
+            raw = next(group for group in match.groups() if group is not None)
+            return chr(int(raw, 16))
+        except (StopIteration, ValueError, OverflowError):
+            return ""
+
+    expanded = _CONFIG_ESCAPED_CODEPOINT_RE.sub(_decode_escape, text)
+    return _ROUTER_STABLE_CONFIG_MARKER in expanded
+
+
+def _router_stable_opt_in_enabled(config: Any) -> bool:
+    if not isinstance(config, dict):
+        return False
+    agent = config.get("agent")
+    if not isinstance(agent, dict):
+        return False
+    router = agent.get("router_stable")
+    if not isinstance(router, dict):
+        return False
+    return str(router.get("mode") or "off").strip().lower() in {
+        "shadow",
+        "advisory",
+    }
 
 
 def _warn_config_parse_failure(config_path: Path, exc: Exception) -> None:
@@ -87,6 +125,9 @@ _LOAD_CONFIG_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
 # _LOAD_CONFIG_CACHE but for read_raw_config() — used when callers want
 # the user's on-disk values without defaults merged in.
 _RAW_CONFIG_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+# Shared across raw and merged readers. Once Router is observed enabled, a
+# corrupt or disappearing config may not silently turn it back off.
+_ROUTER_STABLE_CONFIG_LATCH: set[str] = set()
 # Serializes all config read/write paths. libyaml's C extension is not
 # thread-safe for concurrent safe_load() on the same file, and multiple
 # tool threads (approval.py, browser_tool.py, setup flows) hit
@@ -541,6 +582,25 @@ DEFAULT_CONFIG = {
         # (force on/off for all models), or a list of model-name substrings
         # to match (e.g. ["gpt", "codex", "gemini", "qwen"]).
         "tool_use_enforcement": "auto",
+        # Router Stable is a security-sensitive opt-in. Enabled modes require
+        # immutable packet authority and an externally pinned trust root.
+        "router_stable": {
+            "mode": "off",
+            "control_plane_root": "",
+            "control_plane_manifest_sha256": "",
+            "control_plane_seal_sha256": "",
+            "control_plane_verifier_sha256": "",
+            "authority_gate_sha256": "",
+            "guarded_launcher_sha256": "",
+            "policy_sha256": "",
+            "activation_workspace": "",
+            "activation_bundle": "",
+            "trust_root": "",
+            "trust_root_sha256": "",
+            "allowed_signers": "",
+            "allowed_signers_sha256": "",
+            "management_exception": {"enabled": False},
+        },
         # Staged inactivity warning: send a warning to the user at this
         # threshold before escalating to a full timeout.  The warning fires
         # once per run and does not interrupt the agent.  0 = disable warning.
@@ -4353,40 +4413,60 @@ def cfg_get(cfg: Optional[Dict[str, Any]], *keys: str, default: Any = None) -> A
 
 
 def read_raw_config() -> Dict[str, Any]:
-    """Read ~/.hermes/config.yaml as-is, without merging defaults or migrating.
-
-    Returns the raw YAML dict, or ``{}`` if the file doesn't exist or can't
-    be parsed.  Use this for lightweight config reads where you just need a
-    single value and don't want the overhead of ``load_config()``'s deep-merge
-    + migration pipeline.
-
-    Cached on the config file's (mtime_ns, size) — same strategy as
-    ``load_config()``. Returns a deepcopy on every call since some callers
-    mutate the result before passing to ``save_config()``.
-    """
+    """Read raw config while failing closed for an enabled Router surface."""
     with _CONFIG_LOCK:
+        config_path = get_config_path()
+        path_key = str(config_path)
+        cached = _RAW_CONFIG_CACHE.get(path_key)
+        previously_enabled = (
+            path_key in _ROUTER_STABLE_CONFIG_LATCH
+            or (
+                _router_stable_opt_in_enabled(cached[2])
+                if cached is not None
+                else False
+            )
+        )
         try:
-            config_path = get_config_path()
             st = config_path.stat()
             cache_key = (st.st_mtime_ns, st.st_size)
         except (FileNotFoundError, OSError):
+            if previously_enabled:
+                raise FailClosedConfigError(
+                    "config.yaml disappeared after router_stable was enabled; "
+                    "refusing raw disabled-default fallback"
+                )
             return {}
 
-        path_key = str(config_path)
-        cached = _RAW_CONFIG_CACHE.get(path_key)
         if cached is not None and cached[:2] == cache_key:
             return copy.deepcopy(cached[2])
 
+        config_bytes = b""
         try:
-            with open(config_path, encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
+            config_bytes = config_path.read_bytes()
+            data = yaml.safe_load(config_bytes.decode("utf-8", errors="strict")) or {}
         except Exception as e:
+            if (
+                _config_bytes_contain_router_stable_surface(config_bytes)
+                or previously_enabled
+            ):
+                raise FailClosedConfigError(
+                    "cannot parse raw config.yaml while router_stable is present "
+                    "or was previously enabled; refusing disabled-default fallback"
+                ) from e
             _warn_config_parse_failure(config_path, e)
             return {}
 
         if not isinstance(data, dict):
             data = {}
-        _RAW_CONFIG_CACHE[path_key] = (cache_key[0], cache_key[1], copy.deepcopy(data))
+        if _router_stable_opt_in_enabled(data):
+            _ROUTER_STABLE_CONFIG_LATCH.add(path_key)
+        else:
+            _ROUTER_STABLE_CONFIG_LATCH.discard(path_key)
+        _RAW_CONFIG_CACHE[path_key] = (
+            cache_key[0],
+            cache_key[1],
+            copy.deepcopy(data),
+        )
         return data
 
 
@@ -4435,6 +4515,15 @@ def _load_config_impl(*, want_deepcopy: bool) -> Dict[str, Any]:
         ensure_hermes_home()
         config_path = get_config_path()
         path_key = str(config_path)
+        cached = _LOAD_CONFIG_CACHE.get(path_key)
+        previously_enabled = (
+            path_key in _ROUTER_STABLE_CONFIG_LATCH
+            or (
+                _router_stable_opt_in_enabled(cached[2])
+                if cached is not None
+                else False
+            )
+        )
 
         try:
             st = config_path.stat()
@@ -4442,16 +4531,23 @@ def _load_config_impl(*, want_deepcopy: bool) -> Dict[str, Any]:
         except FileNotFoundError:
             cache_key = None
 
-        cached = _LOAD_CONFIG_CACHE.get(path_key)
         if cached is not None and cache_key is not None and cached[:2] == cache_key:
             return copy.deepcopy(cached[2]) if want_deepcopy else cached[2]
+        if cache_key is None and previously_enabled:
+            raise FailClosedConfigError(
+                "config.yaml disappeared after router_stable was enabled; "
+                "refusing disabled-default fallback"
+            )
 
         config = copy.deepcopy(DEFAULT_CONFIG)
 
         if cache_key is not None:
+            config_bytes = b""
             try:
-                with open(config_path, encoding="utf-8") as f:
-                    user_config = yaml.safe_load(f) or {}
+                config_bytes = config_path.read_bytes()
+                user_config = yaml.safe_load(
+                    config_bytes.decode("utf-8", errors="strict")
+                ) or {}
 
                 if "max_turns" in user_config:
                     agent_user_config = dict(user_config.get("agent") or {})
@@ -4462,30 +4558,32 @@ def _load_config_impl(*, want_deepcopy: bool) -> Dict[str, Any]:
 
                 config = _deep_merge(config, user_config)
             except Exception as e:
+                if (
+                    _config_bytes_contain_router_stable_surface(config_bytes)
+                    or previously_enabled
+                ):
+                    raise FailClosedConfigError(
+                        "cannot parse config.yaml while router_stable is present "
+                        "or was previously enabled; refusing disabled-default fallback"
+                    ) from e
                 _warn_config_parse_failure(config_path, e)
 
         normalized = _normalize_root_model_keys(_normalize_max_turns_config(config))
         expanded = _expand_env_vars(normalized)
+        if _router_stable_opt_in_enabled(expanded):
+            _ROUTER_STABLE_CONFIG_LATCH.add(path_key)
+        else:
+            _ROUTER_STABLE_CONFIG_LATCH.discard(path_key)
         _LAST_EXPANDED_CONFIG_BY_PATH[path_key] = copy.deepcopy(expanded)
         if cache_key is not None:
             # Cache stores a separate deepcopy so subsequent ``load_config()``
-            # (deepcopy=True) callers can mutate freely without affecting the
-            # cached value, and ``load_config_readonly()`` (deepcopy=False)
-            # callers all see the same stable cached object.
+            # callers can mutate freely without affecting the cached value.
             cached_copy = copy.deepcopy(expanded)
             _LOAD_CONFIG_CACHE[path_key] = (cache_key[0], cache_key[1], cached_copy)
-            # On the readonly path return the same cached object subsequent
-            # calls will see — keeps "two readonly calls return the same
-            # object" invariant that callers may rely on for identity checks.
             if not want_deepcopy:
                 return cached_copy
         else:
             _LOAD_CONFIG_CACHE.pop(path_key, None)
-        # First-load result is a fresh dict (not aliased to the cache); safe
-        # to return directly. For the deepcopy=True path this is the
-        # canonical "freshly-built mutable result" the function has always
-        # returned. For the deepcopy=False path with no cache (e.g. config
-        # file missing), it's also fine — callers get an isolated object.
         return expanded
 
 

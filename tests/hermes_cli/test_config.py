@@ -5,13 +5,16 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 import yaml
+import pytest
 
 from hermes_cli.config import (
     DEFAULT_CONFIG,
+    FailClosedConfigError,
     get_hermes_home,
     ensure_hermes_home,
     get_compatible_custom_providers,
     load_config,
+    read_raw_config,
     load_env,
     migrate_config,
     remove_env_value,
@@ -70,6 +73,7 @@ class TestLoadConfigDefaults:
             assert "terminal" in config
             assert config["terminal"]["backend"] == "local"
             assert config["display"]["interim_assistant_messages"] is True
+            assert config["agent"]["router_stable"]["mode"] == "off"
 
     def test_legacy_root_level_max_turns_migrates_to_agent_config(self, tmp_path):
         with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
@@ -154,6 +158,94 @@ class TestLoadConfigParseFailure:
             load_config()
             after_edit = capsys.readouterr().err
             assert "hermes config:" in after_edit, "edited file should re-warn"
+
+    @pytest.mark.parametrize("reader", [load_config, read_raw_config])
+    def test_router_stable_parse_failure_refuses_default_fallback(
+        self, tmp_path, reader
+    ):
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            (tmp_path / "config.yaml").write_text(
+                "agent:\n  router_stable:\n    mode: advisory\n  broken: [\n",
+                encoding="utf-8",
+            )
+            with pytest.raises(FailClosedConfigError, match="disabled-default fallback"):
+                reader()
+
+    @pytest.mark.parametrize("reader", [load_config, read_raw_config])
+    def test_escaped_router_stable_key_parse_failure_refuses(
+        self, tmp_path, reader
+    ):
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            (tmp_path / "config.yaml").write_text(
+                'agent:\n  "router_\\u0073table":\n    mode: shadow\n  broken: [\n',
+                encoding="utf-8",
+            )
+            with pytest.raises(FailClosedConfigError, match="disabled-default fallback"):
+                reader()
+
+    @pytest.mark.parametrize("reader", [load_config, read_raw_config])
+    def test_previously_enabled_router_refuses_missing_file(
+        self, tmp_path, reader
+    ):
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            config_path = tmp_path / "config.yaml"
+            config_path.write_text(
+                "agent:\n  router_stable:\n    mode: shadow\n", encoding="utf-8"
+            )
+            assert reader()["agent"]["router_stable"]["mode"] == "shadow"
+            config_path.unlink()
+            with pytest.raises(FailClosedConfigError, match="disappeared"):
+                reader()
+
+    @pytest.mark.parametrize(
+        "first,second",
+        [(load_config, read_raw_config), (read_raw_config, load_config)],
+    )
+    def test_router_security_latch_crosses_reader_apis(
+        self, tmp_path, first, second
+    ):
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            config_path = tmp_path / "config.yaml"
+            config_path.write_text(
+                "agent:\n  router_stable:\n    mode: advisory\n", encoding="utf-8"
+            )
+            assert first()["agent"]["router_stable"]["mode"] == "advisory"
+            config_path.unlink()
+            with pytest.raises(FailClosedConfigError, match="disappeared"):
+                second()
+
+    @pytest.mark.parametrize("reader", [load_config, read_raw_config])
+    def test_previously_enabled_router_refuses_markerless_corruption(
+        self, tmp_path, reader
+    ):
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            config_path = tmp_path / "config.yaml"
+            config_path.write_text(
+                "agent:\n  router_stable:\n    mode: shadow\n", encoding="utf-8"
+            )
+            reader()
+            config_path.write_text("unrelated: [\n", encoding="utf-8")
+            with pytest.raises(FailClosedConfigError, match="previously enabled"):
+                reader()
+
+    @pytest.mark.parametrize("reader", [load_config, read_raw_config])
+    def test_explicit_off_clears_router_latch(self, tmp_path, reader):
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            config_path = tmp_path / "config.yaml"
+            config_path.write_text(
+                "agent:\n  router_stable:\n    mode: shadow\n", encoding="utf-8"
+            )
+            reader()
+            config_path.write_text(
+                "agent:\n  router_stable:\n    mode: 'off'\n", encoding="utf-8"
+            )
+            assert reader()["agent"]["router_stable"]["mode"] == "off"
+            config_path.unlink()
+            result = reader()
+            if reader is load_config:
+                assert result["agent"]["router_stable"]["mode"] == "off"
+            else:
+                assert result == {}
 
 
 class TestSaveAndLoadRoundtrip:

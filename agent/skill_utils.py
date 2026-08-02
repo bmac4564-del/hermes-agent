@@ -169,6 +169,66 @@ def skill_matches_platform(frontmatter: Dict[str, Any]) -> bool:
     return False
 
 
+# ── Environment matching ──────────────────────────────────────────────────
+
+_KNOWN_ENVIRONMENTS = frozenset({"kanban", "docker", "s6"})
+_ENV_DETECT_CACHE: Dict[str, bool] = {}
+
+
+def _detect_environment(env: str) -> bool:
+    """Return whether a recognized runtime environment is currently active."""
+    if env in _ENV_DETECT_CACHE:
+        return _ENV_DETECT_CACHE[env]
+
+    result = True
+    if env == "kanban":
+        if os.getenv("HERMES_KANBAN_TASK") or os.getenv("HERMES_KANBAN_BOARD"):
+            result = True
+        else:
+            try:
+                from tools.kanban_tools import _profile_has_kanban_toolset
+
+                result = bool(_profile_has_kanban_toolset())
+            except Exception:
+                result = False
+    elif env == "docker":
+        try:
+            from hermes_constants import is_container
+
+            result = is_container()
+        except Exception:
+            result = False
+    elif env == "s6":
+        result = os.path.isdir("/run/s6") or os.path.isdir(
+            "/package/admin/s6-overlay"
+        )
+
+    _ENV_DETECT_CACHE[env] = result
+    return result
+
+
+def skill_matches_environment(frontmatter: Dict[str, Any]) -> bool:
+    """Return True when any declared environment is active.
+
+    Unknown tags fail open so a new metadata value cannot silently hide a skill.
+    Explicit skill loads are not filtered by this offer-time predicate.
+    """
+    environments = frontmatter.get("environments")
+    if not environments:
+        return True
+    if not isinstance(environments, list):
+        environments = [environments]
+    for env in environments:
+        normalized = str(env).lower().strip()
+        if not normalized:
+            continue
+        if normalized not in _KNOWN_ENVIRONMENTS:
+            return True
+        if _detect_environment(normalized):
+            return True
+    return False
+
+
 # ── Disabled skills ───────────────────────────────────────────────────────
 
 
@@ -181,19 +241,12 @@ def get_disabled_skill_names(platform: str | None = None) -> Set[str]:
             ``HERMES_SESSION_PLATFORM`` env vars.  Falls back to the
             global disabled list when no platform is determined.
 
-    Reads the config file directly (no CLI config imports) to stay
-    lightweight.
+    Uses the shared raw-config reader so security-sensitive opt-ins retain
+    fail-closed behavior across config corruption, removal, and reader APIs.
     """
-    config_path = get_config_path()
-    if not config_path.exists():
-        return set()
-    try:
-        parsed = yaml_load(config_path.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.debug("Could not read skill config %s: %s", config_path, e)
-        return set()
-    if not isinstance(parsed, dict):
-        return set()
+    from hermes_cli.config import read_raw_config
+
+    parsed = read_raw_config()
 
     skills_cfg = parsed.get("skills")
     if not isinstance(skills_cfg, dict):
@@ -250,9 +303,10 @@ def get_external_skills_dirs() -> List[Path]:
     parsing a non-trivial config dominates ``hermes`` cold-start time
     when the cache is absent.
     """
+    from hermes_cli.config import read_raw_config
+
+    parsed = read_raw_config()
     config_path = get_config_path()
-    if not config_path.exists():
-        return []
 
     # Cache key: (absolute path, mtime_ns).  stat() is ~2us vs ~85ms for
     # the full YAML parse, so the fast path is nearly free.
@@ -268,10 +322,6 @@ def get_external_skills_dirs() -> List[Path]:
             # Return a copy so callers can't mutate the cached list.
             return list(cached)
 
-    try:
-        parsed = yaml_load(config_path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
     if not isinstance(parsed, dict):
         return []
 

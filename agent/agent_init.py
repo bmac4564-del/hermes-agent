@@ -1039,7 +1039,11 @@ def init_agent(
     try:
         from hermes_cli.config import load_config as _load_agent_config
         _agent_cfg = _load_agent_config()
-    except Exception:
+    except Exception as _config_error:
+        from hermes_cli.config import FailClosedConfigError
+
+        if isinstance(_config_error, FailClosedConfigError):
+            raise
         _agent_cfg = {}
     try:
         agent._tool_guardrails = ToolCallGuardrailController(
@@ -1188,6 +1192,34 @@ def init_agent(
     _agent_section = _agent_cfg.get("agent", {})
     if not isinstance(_agent_section, dict):
         _agent_section = {}
+
+    # Router Stable is genuinely inert while absent/off: do not import Router
+    # modules and do not touch evidence paths. Enabled/malformed configurations
+    # are normalized fail-closed before the first provider-capable turn.
+    _router_raw = _agent_section.get("router_stable")
+    if _router_raw is None or (
+        isinstance(_router_raw, dict) and _router_raw.get("mode") == "off"
+    ):
+        agent._router_stable_config = {"mode": "off"}
+    else:
+        from agent.router_authority import (
+            RouterAuthorityConfigError,
+            normalize_router_stable_config,
+        )
+
+        try:
+            agent._router_stable_config = normalize_router_stable_config(_router_raw)
+        except RouterAuthorityConfigError as _router_config_error:
+            from hermes_cli.config import FailClosedConfigError
+
+            raise FailClosedConfigError(str(_router_config_error)) from _router_config_error
+    agent._router_authority_snapshot = None
+    agent._router_authority_lock = threading.Lock()
+    agent._router_last_result = None
+    agent._router_management_runtime_token = None
+    agent._router_management_authority = None
+    agent._router_management_restored_session = False
+
     agent._tool_use_enforcement = _agent_section.get("tool_use_enforcement", "auto")
 
     # App-level API retry count (wraps each model API call).  Default 3,
